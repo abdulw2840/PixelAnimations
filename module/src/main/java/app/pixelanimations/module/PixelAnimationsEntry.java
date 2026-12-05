@@ -18,6 +18,7 @@ import java.util.Locale;
 import java.util.Map;
 import java.util.Set;
 import java.util.WeakHashMap;
+import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class PixelAnimationsEntry extends XposedModule {
     private static final String TAG = "PixelAnimations";
@@ -57,6 +58,7 @@ public final class PixelAnimationsEntry extends XposedModule {
     };
 
     private String processName;
+    private final AtomicBoolean systemServerProbeInstalled = new AtomicBoolean(false);
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
@@ -68,7 +70,20 @@ public final class PixelAnimationsEntry extends XposedModule {
     public void onPackageReady(PackageReadyParam param) {
         try {
             String packageName = param.getPackageName();
-            if (processName == null || !param.isFirstPackage()) return;
+            if (processName == null) return;
+
+            // The modern libxposed API addresses system_server through the special
+            // virtual scope entry "system". Do not confuse it with the "android" UI process.
+            if ("system_server".equals(processName) || "system".equals(processName)) {
+                if (systemServerProbeInstalled.compareAndSet(false, true)) {
+                    log(Log.INFO, TAG, "SYSTEM_SERVER package callback: package=" + packageName
+                            + " process=" + processName + " firstPackage=" + param.isFirstPackage());
+                    installSystemServerTransitionDiagnostics(param.getClassLoader());
+                }
+                return;
+            }
+
+            if (!param.isFirstPackage()) return;
             if (!ALLOWED_PACKAGES.contains(packageName)) return;
             if (!processName.equals(packageName)) return;
 
@@ -85,6 +100,110 @@ public final class PixelAnimationsEntry extends XposedModule {
             log(Log.ERROR, TAG,
                     "Safe initialization failure. No launcher animation was modified.", error);
         }
+    }
+
+    /*
+     * Read-only system_server instrumentation. This stage deliberately does not
+     * grant permissions or alter transition registration. It establishes which
+     * Android 17 framework entry points Lawnchair reaches before we add a narrow,
+     * UID-scoped permission bridge.
+     */
+    private void installSystemServerTransitionDiagnostics(ClassLoader classLoader) {
+        int installed = 0;
+        String[] frameworkClasses = {
+            "com.android.server.wm.ActivityTaskManagerService",
+            "com.android.server.wm.SafeActivityOptions",
+            "com.android.server.am.ActivityManagerService",
+            "com.android.server.pm.permission.PermissionManagerService",
+            "com.android.server.pm.permission.PermissionManagerServiceImpl"
+        };
+
+        for (String className : frameworkClasses) {
+            try {
+                Class<?> type = Class.forName(className, false, classLoader);
+                StringBuilder inventory = new StringBuilder();
+                for (Method method : type.getDeclaredMethods()) {
+                    String name = method.getName().toLowerCase(Locale.ROOT);
+                    if (name.contains("permission")
+                            || name.contains("remoteanimation")
+                            || name.contains("remotetransition")) {
+                        if (inventory.length() > 0) inventory.append(" | ");
+                        inventory.append(method.toGenericString());
+                    }
+                }
+                log(Log.INFO, TAG, "SYSTEM_SERVER API_INVENTORY class=" + className
+                        + " methods=[" + inventory + "]");
+            } catch (Throwable error) {
+                log(Log.WARN, TAG, "SYSTEM_SERVER class unavailable: " + className
+                        + " error=" + error.getClass().getSimpleName() + ":"
+                        + error.getMessage());
+            }
+        }
+
+        try {
+            Class<?> atms = Class.forName(
+                    "com.android.server.wm.ActivityTaskManagerService", false, classLoader);
+            for (Method method : atms.getDeclaredMethods()) {
+                if ("checkPermission".equals(method.getName())
+                        && method.getParameterCount() == 3
+                        && method.getParameterTypes()[0] == String.class
+                        && method.getParameterTypes()[1] == int.class
+                        && method.getParameterTypes()[2] == int.class) {
+                    method.setAccessible(true);
+                    hook(method)
+                            .setId("pixelanimations.system.atms-check-permission")
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                Object result = chain.proceed();
+                                Object permission = chain.getArg(0);
+                                if ("android.permission.CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS"
+                                        .equals(permission)) {
+                                    log(Log.INFO, TAG, "SYSTEM_SERVER PERMISSION_CHECK permission="
+                                            + permission + " pid=" + chain.getArg(1)
+                                            + " uid=" + chain.getArg(2) + " result=" + result);
+                                }
+                                return result;
+                            });
+                    installed++;
+                }
+                String name = method.getName();
+                if (name.startsWith("registerRemoteAnimation")
+                        || "registerRemoteAnimations".equals(name)
+                        || "setRunningRemoteTransition".equals(name)) {
+                    method.setAccessible(true);
+                    String hookId = "pixelanimations.system.atms-" + name + "-"
+                            + method.getParameterCount() + "-"
+                            + Integer.toHexString(method.toGenericString().hashCode());
+                    hook(method)
+                            .setId(hookId)
+                            .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                            .intercept(chain -> {
+                                log(Log.INFO, TAG, "SYSTEM_SERVER TRANSITION_API_CALL method="
+                                        + method.toGenericString() + " args="
+                                        + describeArguments(chain.getArgs()));
+                                return chain.proceed();
+                            });
+                    installed++;
+                }
+            }
+        } catch (Throwable error) {
+            log(Log.ERROR, TAG, "SYSTEM_SERVER ActivityTaskManagerService probe setup failed",
+                    error);
+        }
+
+        log(Log.INFO, TAG, "SYSTEM_SERVER read-only diagnostics installed hooks=" + installed
+                + ". No permission result or transition behavior was modified.");
+    }
+
+    private static String describeArguments(java.util.List<Object> args) {
+        StringBuilder result = new StringBuilder("[");
+        for (int i = 0; i < args.size(); i++) {
+            if (i > 0) result.append(", ");
+            Object arg = args.get(i);
+            result.append(i).append(":");
+            result.append(arg == null ? "null" : arg.getClass().getName());
+        }
+        return result.append("]").toString();
     }
 
     private void installPixelReferenceTracing(ClassLoader classLoader) {
