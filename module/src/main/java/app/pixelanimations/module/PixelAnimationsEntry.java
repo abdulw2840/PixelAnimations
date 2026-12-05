@@ -440,9 +440,9 @@ public final class PixelAnimationsEntry extends XposedModule {
     }
 
     /*
-     * Build 22: observe the receiving side of Shell remote-transition registration
-     * inside SystemUI. Hooks are before/after observers only; they never change
-     * filters, handler ordering, Binder objects, or animation dispatch.
+     * Build 25: inspect the actual Shell classes loaded by this Android build and
+     * install observers on concrete remote-transition methods throughout the class
+     * hierarchy. This remains read-only: originals are always invoked unchanged.
      */
     private void installSystemUiShellTransitionTracing(ClassLoader classLoader) {
         int installed = 0;
@@ -450,11 +450,15 @@ public final class PixelAnimationsEntry extends XposedModule {
             Class<?> binderClass = Class.forName(
                     "com.android.wm.shell.transition.Transitions$IShellTransitionsImpl",
                     false, classLoader);
-            for (Method method : binderClass.getDeclaredMethods()) {
+            java.util.List<Method> methods = collectHierarchyMethods(binderClass);
+            logSystemUiMethodInventory("IShellTransitionsImpl", binderClass, methods);
+            int binderHooks = 0;
+            for (Method method : methods) {
                 String name = method.getName();
                 if (!"registerRemote".equals(name)
                         && !"registerRemoteForTakeover".equals(name)
                         && !"unregisterRemote".equals(name)) continue;
+                if (java.lang.reflect.Modifier.isAbstract(method.getModifiers())) continue;
                 method.setAccessible(true);
                 String hookId = "pixelanimations.systemui.shell-binder-" + name + "-"
                         + method.getParameterCount() + "-"
@@ -485,8 +489,10 @@ public final class PixelAnimationsEntry extends XposedModule {
                             return result;
                         });
                 installed++;
+                binderHooks++;
                 log(Log.INFO, TAG, "SYSTEMUI hook installed: " + method.toGenericString());
             }
+            log(Log.INFO, TAG, "SYSTEMUI binder candidate hooks installed=" + binderHooks);
         } catch (Throwable error) {
             log(Log.WARN, TAG, "SYSTEMUI Shell binder hook unavailable: "
                     + error.getClass().getSimpleName() + ":" + error.getMessage());
@@ -496,11 +502,15 @@ public final class PixelAnimationsEntry extends XposedModule {
             Class<?> handlerClass = Class.forName(
                     "com.android.wm.shell.transition.RemoteTransitionHandler",
                     false, classLoader);
-            for (Method method : handlerClass.getDeclaredMethods()) {
+            java.util.List<Method> methods = collectHierarchyMethods(handlerClass);
+            logSystemUiMethodInventory("RemoteTransitionHandler", handlerClass, methods);
+            int handlerHooks = 0;
+            for (Method method : methods) {
                 String name = method.getName();
                 if (!"addFiltered".equals(name)
                         && !"addFilteredForTakeover".equals(name)
                         && !"removeFiltered".equals(name)) continue;
+                if (java.lang.reflect.Modifier.isAbstract(method.getModifiers())) continue;
                 method.setAccessible(true);
                 String hookId = "pixelanimations.systemui.remote-handler-" + name + "-"
                         + method.getParameterCount() + "-"
@@ -530,8 +540,11 @@ public final class PixelAnimationsEntry extends XposedModule {
                             return result;
                         });
                 installed++;
+                handlerHooks++;
                 log(Log.INFO, TAG, "SYSTEMUI hook installed: " + method.toGenericString());
             }
+            log(Log.INFO, TAG, "SYSTEMUI remote-handler candidate hooks installed="
+                    + handlerHooks);
         } catch (Throwable error) {
             log(Log.WARN, TAG, "SYSTEMUI RemoteTransitionHandler hook unavailable: "
                     + error.getClass().getSimpleName() + ":" + error.getMessage());
@@ -539,6 +552,52 @@ public final class PixelAnimationsEntry extends XposedModule {
 
         log(Log.INFO, TAG, "SYSTEMUI Shell receiver tracing ready. Installed hooks="
                 + installed + ". No registration or transition behavior was modified.");
+    }
+
+    private static java.util.List<Method> collectHierarchyMethods(Class<?> root) {
+        java.util.LinkedHashMap<String, Method> methods = new java.util.LinkedHashMap<>();
+        for (Class<?> type = root; type != null; type = type.getSuperclass()) {
+            for (Method method : type.getDeclaredMethods()) {
+                StringBuilder key = new StringBuilder(method.getName()).append('(');
+                for (Class<?> parameter : method.getParameterTypes()) {
+                    key.append(parameter.getName()).append(';');
+                }
+                key.append(')').append(method.getReturnType().getName());
+                methods.putIfAbsent(key.toString(), method);
+            }
+        }
+        // Include public inherited methods that may be supplied by an interface base class.
+        for (Method method : root.getMethods()) {
+            StringBuilder key = new StringBuilder(method.getName()).append('(');
+            for (Class<?> parameter : method.getParameterTypes()) {
+                key.append(parameter.getName()).append(';');
+            }
+            key.append(')').append(method.getReturnType().getName());
+            methods.putIfAbsent(key.toString(), method);
+        }
+        return new java.util.ArrayList<>(methods.values());
+    }
+
+    private void logSystemUiMethodInventory(
+            String label, Class<?> root, java.util.List<Method> methods) {
+        StringBuilder inventory = new StringBuilder();
+        for (Method method : methods) {
+            String name = method.getName().toLowerCase(Locale.ROOT);
+            if (!name.contains("remote") && !name.contains("transition")
+                    && !name.contains("filter")) continue;
+            if (inventory.length() > 0) inventory.append(" | ");
+            inventory.append(method.toGenericString());
+            if (inventory.length() > 7000) {
+                inventory.append(" | ...truncated");
+                break;
+            }
+        }
+        String message = "SYSTEMUI CLASS_INVENTORY label=" + label
+                + " class=" + root.getName()
+                + " loader=" + String.valueOf(root.getClassLoader())
+                + " methods=[" + inventory + "]";
+        Log.i(TAG, message);
+        log(Log.INFO, TAG, message);
     }
 
     private void logTransitionFilter(Object filter, String operation) {
