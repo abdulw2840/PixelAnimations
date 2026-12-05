@@ -115,25 +115,31 @@ public final class PixelAnimationsEntry extends XposedModule {
             }
 
             /*
-             * SystemUI can dispatch package-ready callbacks before the framework reports
-             * isFirstPackage=true. Do not put the SystemUI receiver behind that generic
-             * first-package gate. Match only the main SystemUI process; the separate
-             * com.android.systemui:screenshot process is deliberately excluded.
+             * Vector can dispatch the main SystemUI process with packageName="android"
+             * (and other packages such as the dialer) while processName remains
+             * "com.android.systemui". Therefore identify the receiver by PROCESS NAME,
+             * not PackageReadyParam.getPackageName() or isFirstPackage().
+             *
+             * The screenshot process is a separate process and must not be instrumented.
              */
-            if ("com.android.systemui".equals(packageName)) {
-                if (!"com.android.systemui".equals(currentProcess)) {
-                    Log.i(TAG, "SYSTEMUI_SKIP non-main process=" + currentProcess);
-                    return;
-                }
+            if ("com.android.systemui".equals(currentProcess)) {
                 if (systemUiTracingInstalled.compareAndSet(false, true)) {
                     String message = "SystemUI main process recognised. Installing read-only "
-                            + "Shell transition receiver tracing. firstPackage=" + firstPackage;
+                            + "Shell transition receiver tracing. callbackPackage=" + packageName
+                            + " firstPackage=" + firstPackage;
                     Log.i(TAG, message);
                     log(Log.INFO, TAG, message);
                     installSystemUiShellTransitionTracing(param.getClassLoader());
                 } else {
-                    Log.i(TAG, "SYSTEMUI_SKIP tracing already installed process=" + currentProcess);
+                    Log.i(TAG, "SYSTEMUI_SKIP tracing already installed process=" + currentProcess
+                            + " callbackPackage=" + packageName);
                 }
+                return;
+            }
+
+            if (currentProcess.startsWith("com.android.systemui:")) {
+                Log.i(TAG, "SYSTEMUI_SKIP secondary process=" + currentProcess
+                        + " callbackPackage=" + packageName);
                 return;
             }
 
