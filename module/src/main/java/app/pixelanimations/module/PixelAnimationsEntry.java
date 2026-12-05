@@ -367,6 +367,114 @@ public final class PixelAnimationsEntry extends XposedModule {
         log(Log.INFO, TAG,
                 "PIXEL_REF tracing setup complete. Installed hooks: " + installed
                         + ". All hooks call the original method and do not replace animation values.");
+
+        installPixelRegistrationTracing(classLoader);
+    }
+
+    /*
+     * Pixel Launcher gates its transition registration on
+     * CONTROL_REMOTE_APP_TRANSITION_ANIMATIONS and uses two distinct mechanisms:
+     * Activity remote animations and Shell remote transitions via SystemUiProxy.
+     * Trace the launcher-side call sites so a permission check is never mistaken
+     * for a successful registration.
+     */
+    private void installPixelRegistrationTracing(ClassLoader classLoader) {
+        int installed = 0;
+        try {
+            Class<?> managerClass = Class.forName(
+                    TRANSITION_MANAGER, false, classLoader);
+            String[] managerMethods = {
+                "hasControlRemoteAppTransitionPermission",
+                "registerRemoteAnimations",
+                "unregisterRemoteAnimations",
+                "registerRemoteTransitions",
+                "unregisterRemoteTransitions"
+            };
+
+            for (Method method : managerClass.getDeclaredMethods()) {
+                boolean watched = false;
+                for (String name : managerMethods) {
+                    if (name.equals(method.getName())) {
+                        watched = true;
+                        break;
+                    }
+                }
+                if (!watched) continue;
+
+                method.setAccessible(true);
+                String methodName = method.getName();
+                String hookId = "pixelanimations.pixel.registration.manager-"
+                        + methodName + "-" + method.getParameterCount() + "-"
+                        + Integer.toHexString(method.toGenericString().hashCode());
+                hook(method)
+                        .setId(hookId)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            log(Log.INFO, TAG,
+                                    "PIXEL_REF REGISTRATION_API_CALL owner="
+                                            + method.getDeclaringClass().getName()
+                                            + " method=" + method.toGenericString()
+                                            + " args=" + describeArguments(chain.getArgs()));
+                            Object result = chain.proceed();
+                            if ("hasControlRemoteAppTransitionPermission".equals(methodName)) {
+                                log(Log.INFO, TAG,
+                                        "PIXEL_REF REGISTRATION_PERMISSION_GATE result="
+                                                + value(result));
+                            }
+                            return result;
+                        });
+                installed++;
+                log(Log.INFO, TAG,
+                        "PIXEL_REF registration hook installed: "
+                                + method.toGenericString());
+            }
+        } catch (Throwable error) {
+            log(Log.ERROR, TAG,
+                    "PIXEL_REF registration manager hooks failed", error);
+        }
+
+        try {
+            Class<?> systemUiProxyClass = Class.forName(
+                    "com.android.quickstep.SystemUiProxy", false, classLoader);
+            for (Method method : systemUiProxyClass.getDeclaredMethods()) {
+                String name = method.getName();
+                if (!"registerRemoteTransition".equals(name)
+                        && !"unregisterRemoteTransition".equals(name)) {
+                    continue;
+                }
+
+                method.setAccessible(true);
+                String hookId = "pixelanimations.pixel.registration.systemui-proxy-"
+                        + name + "-" + method.getParameterCount() + "-"
+                        + Integer.toHexString(method.toGenericString().hashCode());
+                hook(method)
+                        .setId(hookId)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            log(Log.INFO, TAG,
+                                    "PIXEL_REF SYSTEM_UI_PROXY_CALL method="
+                                            + method.toGenericString()
+                                            + " args=" + describeArguments(chain.getArgs())
+                                            + " shellTransitionsAvailable="
+                                            + (safeField(chain.getThisObject(),
+                                                    "mShellTransitions") != null));
+                            return chain.proceed();
+                        });
+                installed++;
+                log(Log.INFO, TAG,
+                        "PIXEL_REF SystemUiProxy hook installed: "
+                                + method.toGenericString());
+            }
+        } catch (Throwable error) {
+            log(Log.WARN, TAG,
+                    "PIXEL_REF SystemUiProxy tracing unavailable: "
+                            + error.getClass().getSimpleName() + ":"
+                            + error.getMessage());
+        }
+
+        log(Log.INFO, TAG,
+                "PIXEL_REF registration tracing ready. Installed hooks=" + installed
+                        + ". Registration behavior remains unchanged.");
     }
 
     private void logLaunchRequest(Object manager, Object view, Object item) {
