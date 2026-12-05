@@ -2,7 +2,7 @@
     id("com.android.application")
 }
 
-// Build 24: route SystemUI receiver tracing by process identity.
+// Build 25: inventory and scan SystemUI Shell transition method hierarchy.
 android {
     namespace = "app.pixelanimations"
     compileSdk = 36
@@ -11,8 +11,8 @@ android {
         applicationId = "app.pixelanimations"
         minSdk = 26
         targetSdk = 36
-        versionCode = 7
-        versionName = "0.2.5"
+        versionCode = 8
+        versionName = "0.2.6"
     }
 
     compileOptions {
