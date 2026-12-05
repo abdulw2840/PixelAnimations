@@ -9,6 +9,7 @@ import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam;
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
+import io.github.libxposed.api.XposedModuleInterface.SystemServerStartingParam;
 
 import java.lang.reflect.Array;
 import java.lang.reflect.Field;
@@ -63,7 +64,17 @@ public final class PixelAnimationsEntry extends XposedModule {
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         processName = param.getProcessName();
-        log(Log.INFO, TAG, "Module loaded into process: " + processName);
+        log(Log.INFO, TAG, "Module loaded into process: " + processName
+                + " isSystemServer=" + param.isSystemServer());
+    }
+
+    @Override
+    public void onSystemServerStarting(SystemServerStartingParam param) {
+        processName = "system_server";
+        log(Log.INFO, TAG, "SYSTEM_SERVER lifecycle callback received; installing diagnostics.");
+        if (systemServerProbeInstalled.compareAndSet(false, true)) {
+            installSystemServerTransitionDiagnostics(param.getClassLoader());
+        }
     }
 
     @Override
