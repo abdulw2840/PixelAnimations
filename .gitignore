@@ -1,0 +1,18 @@
+# Gradle
+.gradle/
+**/build/
+build/
+
+# Android / IDE
+local.properties
+.idea/
+*.iml
+
+# Signing secrets - NEVER commit these
+**/*.jks
+**/*.keystore
+keystore.properties
+
+# OS/editor
+Thumbs.db
+.DS_Store
