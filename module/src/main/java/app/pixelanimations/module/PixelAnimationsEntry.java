@@ -67,7 +67,7 @@ public final class PixelAnimationsEntry extends XposedModule {
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         processName = param.getProcessName();
-        String message = "BUILD_ID=27 VERSION=0.2.8 module=PixelAnimations"
+        String message = "BUILD_ID=28 VERSION=0.2.9 module=PixelAnimations"
                 + " process=" + processName
                 + " isSystemServer=" + param.isSystemServer();
         // Direct Android logging is a fallback alongside the Vector/Xposed log channel.
@@ -557,6 +557,10 @@ public final class PixelAnimationsEntry extends XposedModule {
                         + " method=" + method.toGenericString());
                 log(Log.INFO, TAG, "SYSTEMUI candidate hook installed source=" + label
                         + " method=" + method.toGenericString());
+                log(Log.INFO, TAG, "SYSTEMUI_HOOK_INSTALL_RESULT source=" + label
+                        + " method=" + method.getName()
+                        + " signature=" + method.toGenericString()
+                        + " status=INSTALLED");
             } catch (Throwable error) {
                 Log.w(TAG, "SYSTEMUI candidate hook failed source=" + label
                         + " method=" + method.toGenericString()
@@ -564,6 +568,11 @@ public final class PixelAnimationsEntry extends XposedModule {
                 log(Log.WARN, TAG, "SYSTEMUI candidate hook failed source=" + label
                         + " method=" + method.toGenericString()
                         + " error=" + error.getClass().getSimpleName());
+                log(Log.ERROR, TAG, "SYSTEMUI_HOOK_INSTALL_RESULT source=" + label
+                        + " method=" + method.getName()
+                        + " signature=" + method.toGenericString()
+                        + " status=FAILED error=" + error.getClass().getName()
+                        + ":" + error.getMessage());
             }
         }
 
@@ -593,32 +602,151 @@ public final class PixelAnimationsEntry extends XposedModule {
                             Object code = args.size() > 0 ? args.get(0) : null;
                             Object flags = args.size() > 3 ? args.get(3) : null;
                             String descriptor = peekParcelInterfaceToken(data);
+                            int transactionCode = code instanceof Number
+                                    ? ((Number) code).intValue() : -1;
+                            String transactionName = resolveBinderTransactionName(
+                                    chain.getThisObject(), transactionCode);
+                            int callerPid = android.os.Binder.getCallingPid();
+                            int callerUid = android.os.Binder.getCallingUid();
                             Log.i(TAG, "SYSTEMUI SHELL_BINDER_TRANSACTION code=" + value(code)
+                                    + " transactionName=" + transactionName
                                     + " flags=" + value(flags)
                                     + " descriptor=" + descriptor
-                                    + " callerPid=" + android.os.Binder.getCallingPid()
-                                    + " callerUid=" + android.os.Binder.getCallingUid()
+                                    + " callerPid=" + callerPid
+                                    + " callerUid=" + callerUid
                                     + " owner=" + method.getDeclaringClass().getName());
                             log(Log.INFO, TAG,
                                     "SYSTEMUI SHELL_BINDER_TRANSACTION code=" + value(code)
+                                            + " transactionName=" + transactionName
                                             + " flags=" + value(flags)
                                             + " descriptor=" + descriptor
-                                            + " callerPid=" + android.os.Binder.getCallingPid()
-                                            + " callerUid=" + android.os.Binder.getCallingUid()
+                                            + " callerPid=" + callerPid
+                                            + " callerUid=" + callerUid
                                             + " owner=" + method.getDeclaringClass().getName());
                             return chain.proceed();
                         });
                 installed++;
                 log(Log.INFO, TAG, "SYSTEMUI binder transaction hook installed: "
                         + method.toGenericString());
+                log(Log.INFO, TAG, "SYSTEMUI_HOOK_INSTALL_RESULT source=shell-binder"
+                        + " method=onTransact signature=" + method.toGenericString()
+                        + " status=INSTALLED");
             } catch (Throwable error) {
                 log(Log.WARN, TAG, "SYSTEMUI binder transaction hook failed: "
                         + error.getClass().getSimpleName() + ":" + error.getMessage());
+                log(Log.ERROR, TAG, "SYSTEMUI_HOOK_INSTALL_RESULT source=shell-binder"
+                        + " method=onTransact signature=" + method.toGenericString()
+                        + " status=FAILED error=" + error.getClass().getName()
+                        + ":" + error.getMessage());
             }
         }
         log(Log.INFO, TAG,
                 "SYSTEMUI binder transaction hooks installed=" + installed);
         return installed;
+    }
+
+    /*
+     * Resolve Binder transaction names from the loaded SystemUI implementation.
+     * Prefer the instance getTransactionName(int) override, then generated
+     * getDefaultTransactionName(int), then reflected TRANSACTION_* constants.
+     * No Parcel contents are consumed and no transition behavior is changed.
+     */
+    private static String resolveBinderTransactionName(Object binder, int code) {
+        if (binder == null || code < 0) return "UNKNOWN";
+
+        java.util.LinkedHashSet<Class<?>> candidateTypes = new java.util.LinkedHashSet<>();
+        collectBinderTransactionTypes(
+                binder.getClass(), candidateTypes, new java.util.HashSet<>(), 0);
+
+        for (Class<?> type : candidateTypes) {
+            for (Method candidate : type.getDeclaredMethods()) {
+                if (!"getTransactionName".equals(candidate.getName())
+                        || candidate.getParameterCount() != 1
+                        || candidate.getParameterTypes()[0] != int.class) {
+                    continue;
+                }
+                try {
+                    candidate.setAccessible(true);
+                    Object resolved;
+                    if (java.lang.reflect.Modifier.isStatic(candidate.getModifiers())) {
+                        resolved = candidate.invoke(null, code);
+                    } else if (candidate.getDeclaringClass().isInstance(binder)) {
+                        resolved = candidate.invoke(binder, code);
+                    } else {
+                        continue;
+                    }
+                    if (resolved instanceof String && !((String) resolved).isEmpty()) {
+                        return (String) resolved;
+                    }
+                } catch (Throwable ignored) {
+                    // Continue to generated Stub helpers/constants if hidden.
+                }
+            }
+        }
+
+        for (Class<?> type : candidateTypes) {
+            for (Method candidate : type.getDeclaredMethods()) {
+                if (!"getDefaultTransactionName".equals(candidate.getName())
+                        || candidate.getParameterCount() != 1
+                        || candidate.getParameterTypes()[0] != int.class
+                        || !java.lang.reflect.Modifier.isStatic(candidate.getModifiers())) {
+                    continue;
+                }
+                try {
+                    candidate.setAccessible(true);
+                    Object resolved = candidate.invoke(null, code);
+                    if (resolved instanceof String && !((String) resolved).isEmpty()) {
+                        return (String) resolved;
+                    }
+                } catch (Throwable ignored) {
+                    // Continue to reflected transaction constants.
+                }
+            }
+        }
+
+        for (Class<?> type : candidateTypes) {
+            for (Field field : type.getDeclaredFields()) {
+                if (!field.getName().startsWith("TRANSACTION_")
+                        || field.getType() != int.class
+                        || !java.lang.reflect.Modifier.isStatic(field.getModifiers())) {
+                    continue;
+                }
+                try {
+                    field.setAccessible(true);
+                    if (field.getInt(null) == code) {
+                        return field.getName().substring("TRANSACTION_".length());
+                    }
+                } catch (Throwable ignored) {
+                    // Keep searching other interface and Stub types.
+                }
+            }
+        }
+        return "UNKNOWN";
+    }
+
+    private static void collectBinderTransactionTypes(
+            Class<?> type,
+            java.util.Set<Class<?>> output,
+            java.util.Set<Class<?>> visited,
+            int depth) {
+        if (type == null || depth > 6 || !visited.add(type)) return;
+        output.add(type);
+
+        collectBinderTransactionTypes(type.getSuperclass(), output, visited, depth + 1);
+        for (Class<?> iface : type.getInterfaces()) {
+            collectBinderTransactionTypes(iface, output, visited, depth + 1);
+        }
+
+        Class<?> enclosing = type.getEnclosingClass();
+        if (enclosing != null) {
+            collectBinderTransactionTypes(enclosing, output, visited, depth + 1);
+            for (Class<?> nested : enclosing.getDeclaredClasses()) {
+                String nestedName = nested.getName();
+                if (nestedName.contains("Stub") || nestedName.contains("IShellTransitions")) {
+                    collectBinderTransactionTypes(nested, output, visited, depth + 1);
+                }
+            }
+        }
     }
 
     private static String peekParcelInterfaceToken(Object value) {

@@ -2,7 +2,7 @@
     id("com.android.application")
 }
 
-// Build 27: Vector allowlisted diagnostics for lifecycle and hook-install verification.
+// Build 28: runtime Binder transaction-name and structured hook-install diagnostics.
 android {
     namespace = "app.pixelanimations"
     compileSdk = 36
@@ -11,8 +11,8 @@ android {
         applicationId = "app.pixelanimations"
         minSdk = 26
         targetSdk = 36
-        versionCode = 10
-        versionName = "0.2.8"
+        versionCode = 11
+        versionName = "0.2.9"
     }
 
     compileOptions {
