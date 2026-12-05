@@ -23,7 +23,7 @@ import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class PixelAnimationsEntry extends XposedModule {
     // Build 21: read-only inspection of framework registration objects; no transition mutation.
-    private static final String TAG = "PixelAnimations";
+    private static final String TAG = "VectorContext"; // Vector 2.2 allowlisted module-log tag.
     private static final String PIXEL_LAUNCHER = "com.google.android.apps.nexuslauncher";
     private static final String TRANSITION_MANAGER =
             "com.android.launcher3.QuickstepTransitionManager";
