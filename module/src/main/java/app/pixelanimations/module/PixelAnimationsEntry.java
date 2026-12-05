@@ -123,6 +123,7 @@ public final class PixelAnimationsEntry extends XposedModule {
         int installed = 0;
         String[] frameworkClasses = {
             "com.android.server.wm.ActivityTaskManagerService",
+            "com.android.server.wm.ActivityClientController",
             "com.android.server.wm.SafeActivityOptions",
             "com.android.server.am.ActivityManagerService",
             "com.android.server.pm.permission.PermissionManagerService",
@@ -200,6 +201,49 @@ public final class PixelAnimationsEntry extends XposedModule {
         } catch (Throwable error) {
             log(Log.ERROR, TAG, "SYSTEM_SERVER ActivityTaskManagerService probe setup failed",
                     error);
+        }
+
+        /*
+         * Android's activity-scoped remote-animation Binder entry points live on
+         * ActivityClientController on newer framework revisions. Hooking ATMS alone
+         * misses this path even though ATMS still owns other registration methods.
+         */
+        try {
+            Class<?> controller = Class.forName(
+                    "com.android.server.wm.ActivityClientController", false, classLoader);
+            int controllerHooks = 0;
+            for (Method method : controller.getDeclaredMethods()) {
+                String name = method.getName();
+                if (!"registerRemoteAnimations".equals(name)
+                        && !"unregisterRemoteAnimations".equals(name)) {
+                    continue;
+                }
+
+                method.setAccessible(true);
+                String hookId = "pixelanimations.system.activity-client-controller-"
+                        + name + "-" + method.getParameterCount() + "-"
+                        + Integer.toHexString(method.toGenericString().hashCode());
+                hook(method)
+                        .setId(hookId)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            log(Log.INFO, TAG,
+                                    "SYSTEM_SERVER ACTIVITY_CLIENT_CONTROLLER_CALL method="
+                                            + method.toGenericString()
+                                            + " callerPid=" + android.os.Binder.getCallingPid()
+                                            + " callerUid=" + android.os.Binder.getCallingUid()
+                                            + " args=" + describeArguments(chain.getArgs()));
+                            return chain.proceed();
+                        });
+                installed++;
+                controllerHooks++;
+            }
+            log(Log.INFO, TAG,
+                    "SYSTEM_SERVER ActivityClientController hooks installed=" + controllerHooks);
+        } catch (Throwable error) {
+            log(Log.WARN, TAG,
+                    "SYSTEM_SERVER ActivityClientController probe unavailable: "
+                            + error.getClass().getSimpleName() + ":" + error.getMessage());
         }
 
         log(Log.INFO, TAG, "SYSTEM_SERVER read-only diagnostics installed hooks=" + installed
