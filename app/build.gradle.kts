@@ -2,7 +2,7 @@
     id("com.android.application")
 }
 
-// Build 23: SystemUI lifecycle diagnostics and receiver instrumentation.
+// Build 24: route SystemUI receiver tracing by process identity.
 android {
     namespace = "app.pixelanimations"
     compileSdk = 36
@@ -11,8 +11,8 @@ android {
         applicationId = "app.pixelanimations"
         minSdk = 26
         targetSdk = 36
-        versionCode = 6
-        versionName = "0.2.4"
+        versionCode = 7
+        versionName = "0.2.5"
     }
 
     compileOptions {
