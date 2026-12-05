@@ -1,4 +1,4 @@
-﻿package app.pixelanimations.module;
+package app.pixelanimations.module;
 
 import android.util.Log;
 
