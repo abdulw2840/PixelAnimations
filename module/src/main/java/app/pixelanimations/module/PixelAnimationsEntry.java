@@ -1,35 +1,36 @@
 package app.pixelanimations.module;
 
+import android.graphics.RectF;
 import android.util.Log;
 import android.view.View;
 import android.view.animation.Interpolator;
-import android.view.animation.PathInterpolator;
 
 import io.github.libxposed.api.XposedInterface;
 import io.github.libxposed.api.XposedModule;
 import io.github.libxposed.api.XposedModuleInterface.ModuleLoadedParam;
 import io.github.libxposed.api.XposedModuleInterface.PackageReadyParam;
 
+import java.lang.reflect.Array;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.util.Collections;
+import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
+import java.util.WeakHashMap;
 
 public final class PixelAnimationsEntry extends XposedModule {
     private static final String TAG = "PixelAnimations";
+    private static final String PIXEL_LAUNCHER = "com.google.android.apps.nexuslauncher";
     private static final String TRANSITION_MANAGER =
             "com.android.launcher3.QuickstepTransitionManager";
-    private static final String ITEM_INFO =
-            "com.android.launcher3.model.data.ItemInfo";
-
-    /*
-     * A crisp, non-overshooting ease-out curve. This replaces Lawnchair's
-     * opening interpolator only; its existing RemoteAnimation runner,
-     * surface transactions, crop and floating-icon lifecycle remain in charge.
-     */
-    private static final Interpolator PIXEL_LAUNCH_INTERPOLATOR =
-            new PathInterpolator(0.16f, 0.76f, 0.24f, 1.0f);
+    private static final String LAUNCHER_ANIMATION_RUNNER =
+            "com.android.launcher3.LauncherAnimationRunner";
+    private static final String BACK_ANIMATION_CONTROLLER =
+            "com.android.quickstep.LauncherBackAnimationController";
 
     private static final Set<String> ALLOWED_PACKAGES = Set.of(
+        PIXEL_LAUNCHER,
         "app.lawnchair",
         "app.lawnchair.debug",
         "app.lawnchair.nightly",
@@ -37,6 +38,23 @@ public final class PixelAnimationsEntry extends XposedModule {
         "app.lawnchair.play",
         "app.lawnchair.play.debug"
     );
+
+    /*
+     * Frame hooks execute on the animation thread. Weak keys avoid retaining completed
+     * animation listener objects. We only reflect/log when progress crosses a 10% bucket.
+     */
+    private static final Map<Object, Integer> OPEN_FRAME_BUCKETS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, Integer> CLOSE_FRAME_BUCKETS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+    private static final Map<Object, Integer> BACK_FRAME_BUCKETS =
+            Collections.synchronizedMap(new WeakHashMap<>());
+
+    private static final String[] OPEN_FLOAT_PROPERTIES = {
+        "mDx", "mDy", "mIconScaleToFitScreen", "mWindowRadius", "mIconAlpha",
+        "mCropRectCenterX", "mCropRectCenterY", "mCropRectWidth", "mCropRectHeight",
+        "mShadowRadius", "mBlurRadius", "mBlurScrimAlpha", "mNavFadeIn", "mNavFadeOut"
+    };
 
     private String processName;
 
@@ -54,74 +72,341 @@ public final class PixelAnimationsEntry extends XposedModule {
             if (!ALLOWED_PACKAGES.contains(packageName)) return;
             if (!processName.equals(packageName)) return;
 
-            log(Log.INFO, TAG, "Supported Lawnchair process recognised: " + packageName);
-            installAppLaunchEasingHook(param.getClassLoader());
+            if (PIXEL_LAUNCHER.equals(packageName)) {
+                log(Log.INFO, TAG,
+                        "Pixel Launcher reference process recognised. Installing read-only tracing.");
+                installPixelReferenceTracing(param.getClassLoader());
+            } else {
+                log(Log.INFO, TAG,
+                        "Lawnchair process recognised: " + packageName
+                                + ". No animation overrides are installed; Pixel reference tracing only.");
+            }
         } catch (Throwable error) {
             log(Log.ERROR, TAG,
-                "Safe initialization failure. Existing launcher animations remain untouched.",
-                error);
+                    "Safe initialization failure. No launcher animation was modified.", error);
         }
     }
 
-    private void installAppLaunchEasingHook(ClassLoader appClassLoader) {
+    private void installPixelReferenceTracing(ClassLoader classLoader) {
+        int installed = 0;
         try {
-            Class<?> managerClass = Class.forName(
-                    TRANSITION_MANAGER, false, appClassLoader);
+            Class<?> managerClass = Class.forName(TRANSITION_MANAGER, false, classLoader);
+            Class<?> itemInfoClass = Class.forName(
+                    "com.android.launcher3.model.data.ItemInfo", false, classLoader);
 
-            Method launchOptionsMethod = null;
-            for (Method method : managerClass.getDeclaredMethods()) {
-                Class<?>[] parameters = method.getParameterTypes();
-                if (method.getName().equals("getActivityLaunchOptions")
-                        && parameters.length == 2
-                        && parameters[0] == View.class
-                        && parameters[1].getName().equals(ITEM_INFO)) {
-                    launchOptionsMethod = method;
-                    break;
-                }
-            }
-
-            if (launchOptionsMethod == null) {
-                throw new NoSuchMethodException(
-                        TRANSITION_MANAGER + ".getActivityLaunchOptions(View, ItemInfo)");
-            }
-
-            Field openingInterpolator = managerClass.getDeclaredField("mOpeningInterpolator");
-            openingInterpolator.setAccessible(true);
-            if (!openingInterpolator.getType().isAssignableFrom(
-                    PIXEL_LAUNCH_INTERPOLATOR.getClass())) {
-                throw new NoSuchFieldException(
-                        "mOpeningInterpolator has unexpected type: "
-                                + openingInterpolator.getType().getName());
-            }
-
-            hook(launchOptionsMethod)
-                    .setId("pixelanimations.icon-launch.easing")
+            Method launchOptions = managerClass.getDeclaredMethod(
+                    "getActivityLaunchOptions", View.class, itemInfoClass);
+            launchOptions.setAccessible(true);
+            hook(launchOptions)
+                    .setId("pixelanimations.pixel.reference.launch-options")
                     .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                     .intercept(chain -> {
                         Object manager = chain.getThisObject();
-                        if (manager != null) {
-                            try {
-                                if (openingInterpolator.get(manager)
-                                        != PIXEL_LAUNCH_INTERPOLATOR) {
-                                    openingInterpolator.set(
-                                            manager, PIXEL_LAUNCH_INTERPOLATOR);
-                                }
-                            } catch (Throwable error) {
-                                log(Log.ERROR, TAG,
-                                        "Could not apply launch easing; using Lawnchair default.",
-                                        error);
-                            }
-                        }
+                        Object view = chain.getArg(0);
+                        Object item = chain.getArg(1);
+                        logLaunchRequest(manager, view, item);
                         return chain.proceed();
                     });
-
+            installed++;
             log(Log.INFO, TAG,
-                    "Installed icon-to-app launch easing hook on "
-                            + launchOptionsMethod.toGenericString());
+                    "PIXEL_REF hook installed: QuickstepTransitionManager.getActivityLaunchOptions(View, ItemInfo)");
+
+            Class<?> appLaunchRunnerClass = Class.forName(
+                    TRANSITION_MANAGER + "$AppLaunchAnimationRunner", false, classLoader);
+            Method appLaunchStart = findMethod(
+                    appLaunchRunnerClass, "onAnimationStart", 5);
+            hook(appLaunchStart)
+                    .setId("pixelanimations.pixel.reference.app-launch-start")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        logRemoteAnimationStart(chain.getThisObject(), chain.getArgs());
+                        return chain.proceed();
+                    });
+            installed++;
+            log(Log.INFO, TAG,
+                    "PIXEL_REF hook installed: QuickstepTransitionManager$AppLaunchAnimationRunner.onAnimationStart");
+
+            Class<?> iconOpenFrameClass = Class.forName(
+                    TRANSITION_MANAGER + "$7", false, classLoader);
+            Method iconOpenFrame = iconOpenFrameClass.getDeclaredMethod(
+                    "onUpdate", float.class, boolean.class);
+            iconOpenFrame.setAccessible(true);
+            hook(iconOpenFrame)
+                    .setId("pixelanimations.pixel.reference.icon-open-frames")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        logIconOpenFrame(
+                                chain.getThisObject(),
+                                ((Number) chain.getArg(0)).floatValue(),
+                                (Boolean) chain.getArg(1));
+                        return result;
+                    });
+            installed++;
+            log(Log.INFO, TAG,
+                    "PIXEL_REF hook installed: QuickstepTransitionManager$7.onUpdate(float, boolean)");
+
+            Class<?> iconCloseFrameClass = Class.forName(
+                    TRANSITION_MANAGER + "$10", false, classLoader);
+            Method iconCloseFrame = iconCloseFrameClass.getDeclaredMethod(
+                    "onUpdate", RectF.class, float.class);
+            iconCloseFrame.setAccessible(true);
+            hook(iconCloseFrame)
+                    .setId("pixelanimations.pixel.reference.icon-close-frames")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        logIconCloseFrame(
+                                chain.getThisObject(),
+                                (RectF) chain.getArg(0),
+                                ((Number) chain.getArg(1)).floatValue());
+                        return result;
+                    });
+            installed++;
+            log(Log.INFO, TAG,
+                    "PIXEL_REF hook installed: QuickstepTransitionManager$10.onUpdate(RectF, float)");
+
+            Class<?> backControllerClass = Class.forName(
+                    BACK_ANIMATION_CONTROLLER, false, classLoader);
+            Method backProgress = findMethod(backControllerClass, "updateBackProgress", 2);
+            hook(backProgress)
+                    .setId("pixelanimations.pixel.reference.back-progress")
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        logBackProgress(
+                                chain.getThisObject(),
+                                ((Number) chain.getArg(0)).floatValue());
+                        return result;
+                    });
+            installed++;
+            log(Log.INFO, TAG,
+                    "PIXEL_REF hook installed: LauncherBackAnimationController.updateBackProgress");
+
         } catch (Throwable error) {
             log(Log.ERROR, TAG,
-                    "Launch easing hook unavailable; Lawnchair's stock animation is preserved.",
+                    "Pixel reference tracing setup stopped after " + installed
+                            + " hooks. Existing Pixel Launcher animations were not changed.",
                     error);
         }
+
+        log(Log.INFO, TAG,
+                "PIXEL_REF tracing setup complete. Installed hooks: " + installed
+                        + ". All hooks call the original method and do not replace animation values.");
+    }
+
+    private void logLaunchRequest(Object manager, Object view, Object item) {
+        String viewName = view == null ? "null" : view.getClass().getName();
+        String tagName = "null";
+        String size = "unknown";
+        if (view instanceof View) {
+            View launchView = (View) view;
+            Object tag = launchView.getTag();
+            tagName = tag == null ? "null" : tag.getClass().getName();
+            size = launchView.getWidth() + "x" + launchView.getHeight();
+        }
+        String itemName = item == null ? "null" : item.getClass().getName();
+        Object itemType = safeField(item, "itemType");
+        Object animationType = safeField(item, "animationType");
+
+        log(Log.INFO, TAG,
+                "PIXEL_REF LAUNCH_REQUEST view=" + viewName
+                        + " viewSize=" + size
+                        + " viewTag=" + tagName
+                        + " item=" + itemName
+                        + " itemType=" + value(itemType)
+                        + " animationType=" + value(animationType));
+
+        logInterpolator(manager, "mOpeningInterpolator");
+        logInterpolator(manager, "mOpeningXInterpolator");
+        logScalarManagerField(manager, "mIsAppLaunchBlurEnabled");
+        logScalarManagerField(manager, "mMaxBlurRadius");
+        logScalarManagerField(manager, "mMaxShadowRadius");
+    }
+
+    private void logInterpolator(Object owner, String fieldName) {
+        Object value = safeField(owner, fieldName);
+        if (!(value instanceof Interpolator)) {
+            log(Log.INFO, TAG, "PIXEL_REF INTERPOLATOR " + fieldName
+                    + " class=" + (value == null ? "null" : value.getClass().getName()));
+            return;
+        }
+
+        Interpolator interpolator = (Interpolator) value;
+        float[] samples = {0f, 0.1f, 0.2f, 0.3f, 0.4f, 0.5f,
+                0.6f, 0.7f, 0.8f, 0.9f, 1f};
+        StringBuilder trace = new StringBuilder();
+        for (float x : samples) {
+            if (trace.length() > 0) trace.append(' ');
+            try {
+                trace.append(String.format(Locale.US, "%.1f:%.4f",
+                        x, interpolator.getInterpolation(x)));
+            } catch (Throwable error) {
+                trace.append(String.format(Locale.US, "%.1f:error", x));
+            }
+        }
+        log(Log.INFO, TAG,
+                "PIXEL_REF INTERPOLATOR " + fieldName
+                        + " class=" + interpolator.getClass().getName()
+                        + " samples=[" + trace + "]");
+    }
+
+    private void logScalarManagerField(Object manager, String fieldName) {
+        Object value = safeField(manager, fieldName);
+        if (value != null) {
+            log(Log.INFO, TAG, "PIXEL_REF MANAGER " + fieldName + "=" + value);
+        }
+    }
+
+    private void logRemoteAnimationStart(Object runner, java.util.List<Object> args) {
+        Object view = safeField(runner, "mV");
+        Object manager = safeField(runner, "this$0");
+        String viewClass = view == null ? "null" : view.getClass().getName();
+        Object transit = args.size() > 0 ? args.get(0) : null;
+
+        log(Log.INFO, TAG,
+                "PIXEL_REF APP_LAUNCH_ANIMATION_START transit=" + value(transit)
+                        + " sourceView=" + viewClass
+                        + " sourceTag=" + value(view instanceof View
+                                ? (((View) view).getTag() == null
+                                    ? null : ((View) view).getTag().getClass().getName())
+                                : null));
+        if (args.size() > 1) logTargets("opening", args.get(1));
+        if (args.size() > 2) logTargets("wallpaper", args.get(2));
+        if (args.size() > 3) logTargets("nonApp", args.get(3));
+        logScalarManagerField(manager, "mIsAppLaunchBlurEnabled");
+    }
+
+    private void logTargets(String label, Object targets) {
+        if (targets == null || !targets.getClass().isArray()) {
+            log(Log.INFO, TAG, "PIXEL_REF TARGETS " + label + "=none");
+            return;
+        }
+
+        int length = Array.getLength(targets);
+        StringBuilder result = new StringBuilder();
+        result.append("PIXEL_REF TARGETS ").append(label).append(" count=").append(length);
+        for (int i = 0; i < length; i++) {
+            Object target = Array.get(targets, i);
+            Object mode = safeField(target, "mode");
+            Object taskId = safeField(target, "taskId");
+            Object taskInfo = safeField(target, "taskInfo");
+            Object topActivity = safeField(taskInfo, "topActivity");
+            Object baseActivity = safeField(taskInfo, "baseActivity");
+            Object bounds = safeField(target, "screenSpaceBounds");
+            result.append(" [").append(i)
+                    .append(" mode=").append(value(mode))
+                    .append(" taskId=").append(value(taskId))
+                    .append(" top=").append(value(topActivity))
+                    .append(" base=").append(value(baseActivity))
+                    .append(" bounds=").append(value(bounds))
+                    .append(']');
+        }
+        log(Log.INFO, TAG, result.toString());
+    }
+
+    private void logIconOpenFrame(Object listener, float progress, boolean initOnly) {
+        int bucket = progressBucket(progress);
+        if (!shouldSample(OPEN_FRAME_BUCKETS, listener, bucket)) return;
+
+        StringBuilder values = new StringBuilder();
+        for (String property : OPEN_FLOAT_PROPERTIES) {
+            Object current = safeField(safeField(listener, property), "value");
+            if (current instanceof Number) {
+                if (values.length() > 0) values.append(' ');
+                values.append(property).append('=')
+                        .append(String.format(Locale.US, "%.3f",
+                                ((Number) current).floatValue()));
+            }
+        }
+        log(Log.INFO, TAG,
+                "PIXEL_REF ICON_OPEN_FRAME p=" + format(progress)
+                        + " initOnly=" + initOnly + " " + values);
+    }
+
+    private void logIconCloseFrame(Object listener, RectF rect, float progress) {
+        int bucket = progressBucket(progress);
+        if (!shouldSample(CLOSE_FRAME_BUCKETS, listener, bucket)) return;
+
+        Object radius = safeField(listener, "windowCornerRadius");
+        Object alphaEnd = safeField(listener, "alphaEndProgress");
+        log(Log.INFO, TAG,
+                "PIXEL_REF ICON_CLOSE_FRAME p=" + format(progress)
+                        + " rect=" + rect
+                        + " cornerRadius=" + value(radius)
+                        + " alphaEndProgress=" + value(alphaEnd));
+    }
+
+    private void logBackProgress(Object controller, float progress) {
+        int bucket = progressBucket(progress);
+        if (!shouldSample(BACK_FRAME_BUCKETS, controller, bucket)) return;
+
+        Object rect = safeField(controller, "mCurrentRect");
+        Object blur = safeField(controller, "mLastBlurRadius");
+        Object scrim = safeField(controller, "mScrimAlpha");
+        Object startRadius = safeField(controller, "mWindowScaleStartCornerRadius");
+        Object endRadius = safeField(controller, "mWindowScaleEndCornerRadius");
+        log(Log.INFO, TAG,
+                "PIXEL_REF BACK_GESTURE_FRAME p=" + format(progress)
+                        + " rect=" + value(rect)
+                        + " blur=" + value(blur)
+                        + " scrim=" + value(scrim)
+                        + " startRadius=" + value(startRadius)
+                        + " endRadius=" + value(endRadius));
+    }
+
+    private static int progressBucket(float progress) {
+        if (Float.isNaN(progress) || Float.isInfinite(progress)) return -1;
+        return Math.max(0, Math.min(10, (int) (progress * 10f)));
+    }
+
+    private static boolean shouldSample(
+            Map<Object, Integer> buckets, Object owner, int bucket) {
+        if (owner == null || bucket < 0) return false;
+        synchronized (buckets) {
+            Integer previous = buckets.get(owner);
+            if (previous != null && previous == bucket) return false;
+            buckets.put(owner, bucket);
+            return true;
+        }
+    }
+
+    private static String format(float value) {
+        return String.format(Locale.US, "%.3f", value);
+    }
+
+    private static String value(Object value) {
+        return value == null ? "null" : String.valueOf(value);
+    }
+
+    private static Object safeField(Object owner, String name) {
+        if (owner == null) return null;
+        try {
+            Class<?> type = owner.getClass();
+            while (type != null) {
+                try {
+                    Field field = type.getDeclaredField(name);
+                    field.setAccessible(true);
+                    return field.get(owner);
+                } catch (NoSuchFieldException ignored) {
+                    type = type.getSuperclass();
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        return null;
+    }
+
+    private static Method findMethod(Class<?> owner, String name, int parameterCount)
+            throws NoSuchMethodException {
+        for (Method method : owner.getDeclaredMethods()) {
+            if (method.getName().equals(name)
+                    && method.getParameterTypes().length == parameterCount) {
+                method.setAccessible(true);
+                return method;
+            }
+        }
+        throw new NoSuchMethodException(
+                owner.getName() + "." + name + " with " + parameterCount + " parameters");
     }
 }
