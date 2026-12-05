@@ -2,7 +2,7 @@
     id("com.android.application")
 }
 
-// Build 25: inventory and scan SystemUI Shell transition method hierarchy.
+// Build 26: deep SystemUI Shell registration and binder transaction tracing.
 android {
     namespace = "app.pixelanimations"
     compileSdk = 36
@@ -11,8 +11,8 @@ android {
         applicationId = "app.pixelanimations"
         minSdk = 26
         targetSdk = 36
-        versionCode = 8
-        versionName = "0.2.6"
+        versionCode = 9
+        versionName = "0.2.7"
     }
 
     compileOptions {
