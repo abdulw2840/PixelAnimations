@@ -2,7 +2,7 @@
     id("com.android.application")
 }
 
-// Build 26: deep SystemUI Shell registration and binder transaction tracing.
+// Build 27: Vector allowlisted diagnostics for lifecycle and hook-install verification.
 android {
     namespace = "app.pixelanimations"
     compileSdk = 36
@@ -11,8 +11,8 @@ android {
         applicationId = "app.pixelanimations"
         minSdk = 26
         targetSdk = 36
-        versionCode = 9
-        versionName = "0.2.7"
+        versionCode = 10
+        versionName = "0.2.8"
     }
 
     compileOptions {
