@@ -39,7 +39,8 @@ public final class PixelAnimationsEntry extends XposedModule {
         "app.lawnchair.nightly",
         "app.lawnchair.nightly.debug",
         "app.lawnchair.play",
-        "app.lawnchair.play.debug"
+        "app.lawnchair.play.debug",
+        "com.android.systemui"
     );
 
     /*
@@ -65,7 +66,7 @@ public final class PixelAnimationsEntry extends XposedModule {
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         processName = param.getProcessName();
-        log(Log.INFO, TAG, "BUILD_ID=21 VERSION=0.2.2 module=PixelAnimations"
+        log(Log.INFO, TAG, "BUILD_ID=22 VERSION=0.2.3 module=PixelAnimations"
                 + " process=" + processName
                 + " isSystemServer=" + param.isSystemServer());
     }
@@ -104,6 +105,10 @@ public final class PixelAnimationsEntry extends XposedModule {
                 log(Log.INFO, TAG,
                         "Pixel Launcher reference process recognised. Installing read-only tracing.");
                 installPixelReferenceTracing(param.getClassLoader());
+            } else if ("com.android.systemui".equals(packageName)) {
+                log(Log.INFO, TAG,
+                        "SystemUI process recognised. Installing read-only Shell transition receiver tracing.");
+                installSystemUiShellTransitionTracing(param.getClassLoader());
             } else {
                 log(Log.INFO, TAG,
                         "Lawnchair process recognised: " + packageName
@@ -378,6 +383,192 @@ public final class PixelAnimationsEntry extends XposedModule {
                         + ". All hooks call the original method and do not replace animation values.");
 
         installPixelRegistrationTracing(classLoader);
+    }
+
+    /*
+     * Build 22: observe the receiving side of Shell remote-transition registration
+     * inside SystemUI. Hooks are before/after observers only; they never change
+     * filters, handler ordering, Binder objects, or animation dispatch.
+     */
+    private void installSystemUiShellTransitionTracing(ClassLoader classLoader) {
+        int installed = 0;
+        try {
+            Class<?> binderClass = Class.forName(
+                    "com.android.wm.shell.transition.Transitions$IShellTransitionsImpl",
+                    false, classLoader);
+            for (Method method : binderClass.getDeclaredMethods()) {
+                String name = method.getName();
+                if (!"registerRemote".equals(name)
+                        && !"registerRemoteForTakeover".equals(name)
+                        && !"unregisterRemote".equals(name)) continue;
+                method.setAccessible(true);
+                String hookId = "pixelanimations.systemui.shell-binder-" + name + "-"
+                        + method.getParameterCount() + "-"
+                        + Integer.toHexString(method.toGenericString().hashCode());
+                hook(method)
+                        .setId(hookId)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            int callerPid = android.os.Binder.getCallingPid();
+                            int callerUid = android.os.Binder.getCallingUid();
+                            java.util.List<Object> args = chain.getArgs();
+                            log(Log.INFO, TAG,
+                                    "SYSTEMUI SHELL_BINDER_CALL method=" + method.toGenericString()
+                                            + " callerPid=" + callerPid
+                                            + " callerUid=" + callerUid
+                                            + " args=" + describeArguments(args));
+                            if (args.size() > 0 && !"unregisterRemote".equals(name)) {
+                                logTransitionFilter(args.get(0), name);
+                            }
+                            int remoteIndex = "unregisterRemote".equals(name) ? 0 : 1;
+                            if (args.size() > remoteIndex) {
+                                inspectRemoteTransition(args.get(remoteIndex),
+                                        "SystemUI.IShellTransitionsImpl." + name);
+                            }
+                            Object result = chain.proceed();
+                            log(Log.INFO, TAG, "SYSTEMUI SHELL_BINDER_RETURN method=" + name
+                                    + " callerUid=" + callerUid);
+                            return result;
+                        });
+                installed++;
+                log(Log.INFO, TAG, "SYSTEMUI hook installed: " + method.toGenericString());
+            }
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "SYSTEMUI Shell binder hook unavailable: "
+                    + error.getClass().getSimpleName() + ":" + error.getMessage());
+        }
+
+        try {
+            Class<?> handlerClass = Class.forName(
+                    "com.android.wm.shell.transition.RemoteTransitionHandler",
+                    false, classLoader);
+            for (Method method : handlerClass.getDeclaredMethods()) {
+                String name = method.getName();
+                if (!"addFiltered".equals(name)
+                        && !"addFilteredForTakeover".equals(name)
+                        && !"removeFiltered".equals(name)) continue;
+                method.setAccessible(true);
+                String hookId = "pixelanimations.systemui.remote-handler-" + name + "-"
+                        + method.getParameterCount() + "-"
+                        + Integer.toHexString(method.toGenericString().hashCode());
+                hook(method)
+                        .setId(hookId)
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            java.util.List<Object> args = chain.getArgs();
+                            log(Log.INFO, TAG,
+                                    "SYSTEMUI REMOTE_HANDLER_CALL method=" + method.toGenericString()
+                                            + " args=" + describeArguments(args));
+                            if (args.size() > 0 && !"removeFiltered".equals(name)) {
+                                logTransitionFilter(args.get(0), name);
+                            }
+                            int remoteIndex = "removeFiltered".equals(name) ? 0 : 1;
+                            if (args.size() > remoteIndex) {
+                                inspectRemoteTransition(args.get(remoteIndex),
+                                        "SystemUI.RemoteTransitionHandler." + name);
+                            }
+                            Object result = chain.proceed();
+                            Object normal = safeField(chain.getThisObject(), "mFilters");
+                            Object takeover = safeField(chain.getThisObject(), "mTakeoverFilters");
+                            log(Log.INFO, TAG, "SYSTEMUI REMOTE_HANDLER_STATE method=" + name
+                                    + " normalFilterCount=" + collectionSize(normal)
+                                    + " takeoverFilterCount=" + collectionSize(takeover));
+                            return result;
+                        });
+                installed++;
+                log(Log.INFO, TAG, "SYSTEMUI hook installed: " + method.toGenericString());
+            }
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "SYSTEMUI RemoteTransitionHandler hook unavailable: "
+                    + error.getClass().getSimpleName() + ":" + error.getMessage());
+        }
+
+        log(Log.INFO, TAG, "SYSTEMUI Shell receiver tracing ready. Installed hooks="
+                + installed + ". No registration or transition behavior was modified.");
+    }
+
+    private void logTransitionFilter(Object filter, String operation) {
+        if (filter == null) {
+            log(Log.INFO, TAG, "SYSTEMUI TRANSITION_FILTER operation=" + operation + " value=null");
+            return;
+        }
+        Object requirements = safeField(filter, "mRequirements");
+        log(Log.INFO, TAG, "SYSTEMUI TRANSITION_FILTER operation=" + operation
+                + " class=" + filter.getClass().getName()
+                + " fields={" + describeSimpleFields(filter, 16) + "}"
+                + " requirements=" + describeCollectionItems(requirements, 8));
+    }
+
+    private static String describeSimpleFields(Object owner, int limit) {
+        if (owner == null) return "null";
+        StringBuilder out = new StringBuilder();
+        int count = 0;
+        for (Class<?> type = owner.getClass(); type != null && count < limit;
+                type = type.getSuperclass()) {
+            for (Field field : type.getDeclaredFields()) {
+                if (count >= limit || field.isSynthetic()) continue;
+                try {
+                    field.setAccessible(true);
+                    Object v = field.get(owner);
+                    if (v == null || v instanceof String || v instanceof Number
+                            || v instanceof Boolean || v instanceof Character
+                            || v.getClass().isEnum()) {
+                        if (out.length() > 0) out.append(", ");
+                        out.append(field.getName()).append('=').append(value(v));
+                        count++;
+                    } else if (v.getClass().isArray()) {
+                        if (out.length() > 0) out.append(", ");
+                        out.append(field.getName()).append("=array(")
+                                .append(Array.getLength(v)).append(")");
+                        count++;
+                    } else if (v instanceof java.util.Collection) {
+                        if (out.length() > 0) out.append(", ");
+                        out.append(field.getName()).append("=collection(")
+                                .append(((java.util.Collection<?>) v).size()).append(")");
+                        count++;
+                    } else if (v instanceof Map) {
+                        if (out.length() > 0) out.append(", ");
+                        out.append(field.getName()).append("=map(")
+                                .append(((Map<?, ?>) v).size()).append(")");
+                        count++;
+                    } else {
+                        if (out.length() > 0) out.append(", ");
+                        out.append(field.getName()).append("=").append(className(v));
+                        count++;
+                    }
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+        return out.toString();
+    }
+
+    private static String describeCollectionItems(Object collection, int limit) {
+        if (collection == null) return "null";
+        if (!(collection instanceof Iterable)) {
+            return className(collection) + "(" + collectionSize(collection) + ")";
+        }
+        StringBuilder out = new StringBuilder("[");
+        int count = 0;
+        for (Object item : (Iterable<?>) collection) {
+            if (count >= limit) {
+                out.append(", ...");
+                break;
+            }
+            if (count > 0) out.append("; ");
+            out.append(className(item)).append("{")
+                    .append(describeSimpleFields(item, 12)).append("}");
+            count++;
+        }
+        return out.append("]").toString();
+    }
+
+    private static int collectionSize(Object collection) {
+        if (collection instanceof java.util.Collection) {
+            return ((java.util.Collection<?>) collection).size();
+        }
+        if (collection instanceof Map) return ((Map<?, ?>) collection).size();
+        return -1;
     }
 
     /*
