@@ -1,4 +1,4 @@
-﻿package app.pixelanimations;
+package app.pixelanimations;
 
 import android.app.Activity;
 import android.os.Bundle;
