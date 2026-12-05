@@ -6,3 +6,4 @@ app.lawnchair.nightly.debug
 app.lawnchair.play
 app.lawnchair.play.debug
 system
+com.android.systemui
