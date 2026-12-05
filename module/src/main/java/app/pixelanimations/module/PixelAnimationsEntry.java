@@ -64,7 +64,8 @@ public final class PixelAnimationsEntry extends XposedModule {
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         processName = param.getProcessName();
-        log(Log.INFO, TAG, "Module loaded into process: " + processName
+        log(Log.INFO, TAG, "BUILD_ID=20 VERSION=0.2.1 module=PixelAnimations"
+                + " process=" + processName
                 + " isSystemServer=" + param.isSystemServer());
     }
 
