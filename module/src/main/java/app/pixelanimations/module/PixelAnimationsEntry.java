@@ -22,7 +22,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class PixelAnimationsEntry extends XposedModule {
-    // Build 20 source marker: verifies that the uniquely versioned APK includes this tracer.
+    // Build 21: read-only inspection of framework registration objects.
     private static final String TAG = "PixelAnimations";
     private static final String PIXEL_LAUNCHER = "com.google.android.apps.nexuslauncher";
     private static final String TRANSITION_MANAGER =
@@ -65,7 +65,7 @@ public final class PixelAnimationsEntry extends XposedModule {
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         processName = param.getProcessName();
-        log(Log.INFO, TAG, "BUILD_ID=20 VERSION=0.2.1 module=PixelAnimations"
+        log(Log.INFO, TAG, "BUILD_ID=21 VERSION=0.2.2 module=PixelAnimations"
                 + " process=" + processName
                 + " isSystemServer=" + param.isSystemServer());
     }
@@ -229,12 +229,19 @@ public final class PixelAnimationsEntry extends XposedModule {
                         .setId(hookId)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
+                            int callerPid = android.os.Binder.getCallingPid();
+                            int callerUid = android.os.Binder.getCallingUid();
                             log(Log.INFO, TAG,
                                     "SYSTEM_SERVER ACTIVITY_CLIENT_CONTROLLER_CALL method="
                                             + method.toGenericString()
-                                            + " callerPid=" + android.os.Binder.getCallingPid()
-                                            + " callerUid=" + android.os.Binder.getCallingUid()
+                                            + " callerPid=" + callerPid
+                                            + " callerUid=" + callerUid
                                             + " args=" + describeArguments(chain.getArgs()));
+                            if ("registerRemoteAnimations".equals(name)
+                                    && chain.getArgs().size() > 1) {
+                                inspectRemoteAnimationDefinition(
+                                        chain.getArg(1), callerPid, callerUid);
+                            }
                             return chain.proceed();
                         });
                 installed++;
@@ -457,9 +464,13 @@ public final class PixelAnimationsEntry extends XposedModule {
                                     "PIXEL_REF SYSTEM_UI_PROXY_CALL method="
                                             + method.toGenericString()
                                             + " args=" + describeArguments(chain.getArgs())
-                                            + " shellTransitionsAvailable="
+                                            + " shellTransitionsFieldPresent="
                                             + (safeField(chain.getThisObject(),
                                                     "mShellTransitions") != null));
+                            if (chain.getArgs().size() > 0) {
+                                inspectRemoteTransition(chain.getArg(0),
+                                        "SystemUiProxy." + name);
+                            }
                             return chain.proceed();
                         });
                 installed++;
@@ -477,6 +488,111 @@ public final class PixelAnimationsEntry extends XposedModule {
         log(Log.INFO, TAG,
                 "PIXEL_REF registration tracing ready. Installed hooks=" + installed
                         + ". Registration behavior remains unchanged.");
+    }
+
+    /*
+     * Build 21 registration-object inspection. These routines are deliberately
+     * observational: they read framework fields/getters and log class/primitive
+     * metadata only. They never call animation callbacks or mutate registration data.
+     */
+    private void inspectRemoteAnimationDefinition(
+            Object definition, int callerPid, int callerUid) {
+        if (definition == null) {
+            log(Log.INFO, TAG, "REG_OBJECT LEGACY_DEFINITION null callerPid="
+                    + callerPid + " callerUid=" + callerUid);
+            return;
+        }
+        Object map = safeField(definition, "mTransitionAnimationMap");
+        log(Log.INFO, TAG, "REG_OBJECT LEGACY_DEFINITION class="
+                + definition.getClass().getName()
+                + " mapClass=" + className(map)
+                + " callerPid=" + callerPid + " callerUid=" + callerUid);
+        if (map == null) return;
+        try {
+            Method sizeMethod = map.getClass().getMethod("size");
+            Method keyAtMethod = map.getClass().getMethod("keyAt", int.class);
+            Method valueAtMethod = map.getClass().getMethod("valueAt", int.class);
+            int size = ((Number) sizeMethod.invoke(map)).intValue();
+            for (int i = 0; i < size; i++) {
+                Object key = keyAtMethod.invoke(map, i);
+                Object entry = valueAtMethod.invoke(map, i);
+                Object adapter = safeField(entry, "adapter");
+                Object filter = safeField(entry, "activityTypeFilter");
+                Object runner = invokeNoArg(adapter, "getRunner");
+                Object duration = invokeNoArg(adapter, "getDuration");
+                Object delay = invokeNoArg(adapter, "getStatusBarTransitionDelay");
+                if (duration == null) duration = safeField(adapter, "mDuration");
+                if (delay == null) delay = safeField(adapter, "mStatusBarTransitionDelay");
+                if (runner == null) runner = safeField(adapter, "mRunner");
+                log(Log.INFO, TAG, "REG_OBJECT LEGACY_ENTRY index=" + i
+                        + " transitionId=" + value(key)
+                        + " activityTypeFilter=" + value(filter)
+                        + " adapterClass=" + className(adapter)
+                        + " runnerClass=" + className(runner)
+                        + " durationMs=" + value(duration)
+                        + " statusBarDelayMs=" + value(delay));
+            }
+        } catch (Throwable error) {
+            log(Log.WARN, TAG, "REG_OBJECT LEGACY_MAP_INSPECTION_FAILED mapClass="
+                    + map.getClass().getName() + " error="
+                    + error.getClass().getSimpleName() + ":" + error.getMessage());
+        }
+    }
+
+    private void inspectRemoteTransition(Object transition, String source) {
+        if (transition == null) {
+            log(Log.INFO, TAG, "REG_OBJECT REMOTE_TRANSITION source=" + source + " value=null");
+            return;
+        }
+        Class<?> type = transition.getClass();
+        StringBuilder fields = new StringBuilder();
+        String[] interesting = {
+            "mRemoteTransition", "mAppThread", "mDebugName",
+            "mIsDeathHandlerSet", "mRemoteTransitionWrapper"
+        };
+        for (String fieldName : interesting) {
+            Object fieldValue = safeField(transition, fieldName);
+            if (fields.length() > 0) fields.append(' ');
+            fields.append(fieldName).append('=');
+            if (fieldValue == null) {
+                fields.append("null");
+            } else if (fieldValue instanceof String || fieldValue instanceof Number
+                    || fieldValue instanceof Boolean) {
+                fields.append(value(fieldValue));
+            } else {
+                fields.append(className(fieldValue));
+            }
+        }
+        log(Log.INFO, TAG, "REG_OBJECT REMOTE_TRANSITION source=" + source
+                + " class=" + type.getName() + " fields=[" + fields + "]");
+    }
+
+    private static Object invokeNoArg(Object owner, String methodName) {
+        if (owner == null) return null;
+        try {
+            Method method = owner.getClass().getMethod(methodName);
+            method.setAccessible(true);
+            return method.invoke(owner);
+        } catch (Throwable ignored) {
+            try {
+                Class<?> type = owner.getClass();
+                while (type != null) {
+                    try {
+                        Method method = type.getDeclaredMethod(methodName);
+                        method.setAccessible(true);
+                        return method.invoke(owner);
+                    } catch (NoSuchMethodException missing) {
+                        type = type.getSuperclass();
+                    }
+                }
+            } catch (Throwable ignoredAgain) {
+            }
+        }
+        return null;
+    }
+
+    private static String className(Object object) {
+        return object == null ? "null" : object.getClass().getName();
     }
 
     private void logLaunchRequest(Object manager, Object view, Object item) {
