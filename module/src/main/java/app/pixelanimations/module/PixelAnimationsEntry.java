@@ -22,7 +22,7 @@ import java.util.WeakHashMap;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 public final class PixelAnimationsEntry extends XposedModule {
-    // Build 21: read-only inspection of framework registration objects.
+    // Build 21: read-only inspection of framework registration objects; no transition mutation.
     private static final String TAG = "PixelAnimations";
     private static final String PIXEL_LAUNCHER = "com.google.android.apps.nexuslauncher";
     private static final String TRANSITION_MANAGER =
