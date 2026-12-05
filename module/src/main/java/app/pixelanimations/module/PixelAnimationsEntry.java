@@ -62,18 +62,23 @@ public final class PixelAnimationsEntry extends XposedModule {
 
     private String processName;
     private final AtomicBoolean systemServerProbeInstalled = new AtomicBoolean(false);
+    private final AtomicBoolean systemUiTracingInstalled = new AtomicBoolean(false);
 
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         processName = param.getProcessName();
-        log(Log.INFO, TAG, "BUILD_ID=22 VERSION=0.2.3 module=PixelAnimations"
+        String message = "BUILD_ID=23 VERSION=0.2.4 module=PixelAnimations"
                 + " process=" + processName
-                + " isSystemServer=" + param.isSystemServer());
+                + " isSystemServer=" + param.isSystemServer();
+        // Direct Android logging is a fallback alongside the Vector/Xposed log channel.
+        Log.i(TAG, message);
+        log(Log.INFO, TAG, message);
     }
 
     @Override
     public void onSystemServerStarting(SystemServerStartingParam param) {
         processName = "system_server";
+        Log.i(TAG, "SYSTEM_SERVER lifecycle callback received; installing diagnostics.");
         log(Log.INFO, TAG, "SYSTEM_SERVER lifecycle callback received; installing diagnostics.");
         if (systemServerProbeInstalled.compareAndSet(false, true)) {
             installSystemServerTransitionDiagnostics(param.getClassLoader());
@@ -84,37 +89,80 @@ public final class PixelAnimationsEntry extends XposedModule {
     public void onPackageReady(PackageReadyParam param) {
         try {
             String packageName = param.getPackageName();
-            if (processName == null) return;
+            String currentProcess = processName;
+            boolean firstPackage = param.isFirstPackage();
+            String lifecycleMessage = "LIFECYCLE_PACKAGE_READY package=" + packageName
+                    + " process=" + currentProcess + " firstPackage=" + firstPackage;
+            // This line remains visible even if Vector's module log channel is muted.
+            Log.i(TAG, lifecycleMessage);
+            log(Log.INFO, TAG, lifecycleMessage);
 
-            // The modern libxposed API addresses system_server through the special
-            // virtual scope entry "system". Do not confuse it with the "android" UI process.
-            if ("system_server".equals(processName) || "system".equals(processName)) {
+            if (currentProcess == null) {
+                Log.w(TAG, "LIFECYCLE_SKIP reason=processName-null package=" + packageName);
+                return;
+            }
+
+            // system_server uses Vector's virtual "system" scope name.
+            if ("system_server".equals(currentProcess) || "system".equals(currentProcess)) {
                 if (systemServerProbeInstalled.compareAndSet(false, true)) {
-                    log(Log.INFO, TAG, "SYSTEM_SERVER package callback: package=" + packageName
-                            + " process=" + processName + " firstPackage=" + param.isFirstPackage());
+                    String message = "SYSTEM_SERVER package callback: package=" + packageName
+                            + " process=" + currentProcess + " firstPackage=" + firstPackage;
+                    Log.i(TAG, message);
+                    log(Log.INFO, TAG, message);
                     installSystemServerTransitionDiagnostics(param.getClassLoader());
                 }
                 return;
             }
 
-            if (!param.isFirstPackage()) return;
-            if (!ALLOWED_PACKAGES.contains(packageName)) return;
-            if (!processName.equals(packageName)) return;
+            /*
+             * SystemUI can dispatch package-ready callbacks before the framework reports
+             * isFirstPackage=true. Do not put the SystemUI receiver behind that generic
+             * first-package gate. Match only the main SystemUI process; the separate
+             * com.android.systemui:screenshot process is deliberately excluded.
+             */
+            if ("com.android.systemui".equals(packageName)) {
+                if (!"com.android.systemui".equals(currentProcess)) {
+                    Log.i(TAG, "SYSTEMUI_SKIP non-main process=" + currentProcess);
+                    return;
+                }
+                if (systemUiTracingInstalled.compareAndSet(false, true)) {
+                    String message = "SystemUI main process recognised. Installing read-only "
+                            + "Shell transition receiver tracing. firstPackage=" + firstPackage;
+                    Log.i(TAG, message);
+                    log(Log.INFO, TAG, message);
+                    installSystemUiShellTransitionTracing(param.getClassLoader());
+                } else {
+                    Log.i(TAG, "SYSTEMUI_SKIP tracing already installed process=" + currentProcess);
+                }
+                return;
+            }
+
+            // Remaining app-specific tracing is only installed for the first package callback.
+            if (!firstPackage) {
+                Log.i(TAG, "LIFECYCLE_SKIP reason=not-first-package package=" + packageName);
+                return;
+            }
+            if (!ALLOWED_PACKAGES.contains(packageName)) {
+                Log.i(TAG, "LIFECYCLE_SKIP reason=package-not-allowed package=" + packageName);
+                return;
+            }
+            if (!currentProcess.equals(packageName)) {
+                Log.i(TAG, "LIFECYCLE_SKIP reason=process-package-mismatch package=" + packageName
+                        + " process=" + currentProcess);
+                return;
+            }
 
             if (PIXEL_LAUNCHER.equals(packageName)) {
                 log(Log.INFO, TAG,
                         "Pixel Launcher reference process recognised. Installing read-only tracing.");
                 installPixelReferenceTracing(param.getClassLoader());
-            } else if ("com.android.systemui".equals(packageName)) {
-                log(Log.INFO, TAG,
-                        "SystemUI process recognised. Installing read-only Shell transition receiver tracing.");
-                installSystemUiShellTransitionTracing(param.getClassLoader());
             } else {
                 log(Log.INFO, TAG,
                         "Lawnchair process recognised: " + packageName
                                 + ". No animation overrides are installed; Pixel reference tracing only.");
             }
         } catch (Throwable error) {
+            Log.e(TAG, "Safe initialization failure. No launcher animation was modified.", error);
             log(Log.ERROR, TAG,
                     "Safe initialization failure. No launcher animation was modified.", error);
         }
