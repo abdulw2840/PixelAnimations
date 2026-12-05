@@ -67,7 +67,7 @@ public final class PixelAnimationsEntry extends XposedModule {
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         processName = param.getProcessName();
-        String message = "BUILD_ID=23 VERSION=0.2.4 module=PixelAnimations"
+        String message = "BUILD_ID=26 VERSION=0.2.7 module=PixelAnimations"
                 + " process=" + processName
                 + " isSystemServer=" + param.isSystemServer();
         // Direct Android logging is a fallback alongside the Vector/Xposed log channel.
@@ -444,57 +444,26 @@ public final class PixelAnimationsEntry extends XposedModule {
      * install observers on concrete remote-transition methods throughout the class
      * hierarchy. This remains read-only: originals are always invoked unchanged.
      */
+    /*
+     * Build 26: inspect the real runtime surface, including obfuscated method names,
+     * interface ancestry, binder transaction dispatch, and methods whose signatures
+     * carry RemoteTransition / TransitionFilter types. All hooks are observational.
+     */
     private void installSystemUiShellTransitionTracing(ClassLoader classLoader) {
         int installed = 0;
+
         try {
             Class<?> binderClass = Class.forName(
                     "com.android.wm.shell.transition.Transitions$IShellTransitionsImpl",
                     false, classLoader);
-            java.util.List<Method> methods = collectHierarchyMethods(binderClass);
-            logSystemUiMethodInventory("IShellTransitionsImpl", binderClass, methods);
-            int binderHooks = 0;
-            for (Method method : methods) {
-                String name = method.getName();
-                if (!"registerRemote".equals(name)
-                        && !"registerRemoteForTakeover".equals(name)
-                        && !"unregisterRemote".equals(name)) continue;
-                if (java.lang.reflect.Modifier.isAbstract(method.getModifiers())) continue;
-                method.setAccessible(true);
-                String hookId = "pixelanimations.systemui.shell-binder-" + name + "-"
-                        + method.getParameterCount() + "-"
-                        + Integer.toHexString(method.toGenericString().hashCode());
-                hook(method)
-                        .setId(hookId)
-                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
-                        .intercept(chain -> {
-                            int callerPid = android.os.Binder.getCallingPid();
-                            int callerUid = android.os.Binder.getCallingUid();
-                            java.util.List<Object> args = chain.getArgs();
-                            log(Log.INFO, TAG,
-                                    "SYSTEMUI SHELL_BINDER_CALL method=" + method.toGenericString()
-                                            + " callerPid=" + callerPid
-                                            + " callerUid=" + callerUid
-                                            + " args=" + describeArguments(args));
-                            if (args.size() > 0 && !"unregisterRemote".equals(name)) {
-                                logTransitionFilter(args.get(0), name);
-                            }
-                            int remoteIndex = "unregisterRemote".equals(name) ? 0 : 1;
-                            if (args.size() > remoteIndex) {
-                                inspectRemoteTransition(args.get(remoteIndex),
-                                        "SystemUI.IShellTransitionsImpl." + name);
-                            }
-                            Object result = chain.proceed();
-                            log(Log.INFO, TAG, "SYSTEMUI SHELL_BINDER_RETURN method=" + name
-                                    + " callerUid=" + callerUid);
-                            return result;
-                        });
-                installed++;
-                binderHooks++;
-                log(Log.INFO, TAG, "SYSTEMUI hook installed: " + method.toGenericString());
-            }
-            log(Log.INFO, TAG, "SYSTEMUI binder candidate hooks installed=" + binderHooks);
+            logSystemUiClassSurface("IShellTransitionsImpl", binderClass, true);
+            installed += installSystemUiRegistrationCandidates(
+                    "shell-binder", binderClass);
+            installed += installShellBinderTransactionTracing(binderClass);
         } catch (Throwable error) {
-            log(Log.WARN, TAG, "SYSTEMUI Shell binder hook unavailable: "
+            Log.w(TAG, "SYSTEMUI Shell binder surface unavailable: "
+                    + error.getClass().getSimpleName() + ":" + error.getMessage());
+            log(Log.WARN, TAG, "SYSTEMUI Shell binder surface unavailable: "
                     + error.getClass().getSimpleName() + ":" + error.getMessage());
         }
 
@@ -502,80 +471,316 @@ public final class PixelAnimationsEntry extends XposedModule {
             Class<?> handlerClass = Class.forName(
                     "com.android.wm.shell.transition.RemoteTransitionHandler",
                     false, classLoader);
-            java.util.List<Method> methods = collectHierarchyMethods(handlerClass);
-            logSystemUiMethodInventory("RemoteTransitionHandler", handlerClass, methods);
-            int handlerHooks = 0;
-            for (Method method : methods) {
-                String name = method.getName();
-                if (!"addFiltered".equals(name)
-                        && !"addFilteredForTakeover".equals(name)
-                        && !"removeFiltered".equals(name)) continue;
-                if (java.lang.reflect.Modifier.isAbstract(method.getModifiers())) continue;
+            logSystemUiClassSurface("RemoteTransitionHandler", handlerClass, true);
+            installed += installSystemUiRegistrationCandidates(
+                    "remote-handler", handlerClass);
+        } catch (Throwable error) {
+            Log.w(TAG, "SYSTEMUI RemoteTransitionHandler surface unavailable: "
+                    + error.getClass().getSimpleName() + ":" + error.getMessage());
+            log(Log.WARN, TAG, "SYSTEMUI RemoteTransitionHandler surface unavailable: "
+                    + error.getClass().getSimpleName() + ":" + error.getMessage());
+        }
+
+        try {
+            Class<?> transitionsClass = Class.forName(
+                    "com.android.wm.shell.transition.Transitions", false, classLoader);
+            logSystemUiClassSurface("Transitions", transitionsClass, false);
+            installed += installSystemUiRegistrationCandidates(
+                    "transitions-controller", transitionsClass);
+        } catch (Throwable error) {
+            Log.w(TAG, "SYSTEMUI Transitions controller surface unavailable: "
+                    + error.getClass().getSimpleName() + ":" + error.getMessage());
+            log(Log.WARN, TAG, "SYSTEMUI Transitions controller surface unavailable: "
+                    + error.getClass().getSimpleName() + ":" + error.getMessage());
+        }
+
+        log(Log.INFO, TAG, "SYSTEMUI Shell receiver tracing ready. Installed hooks="
+                + installed + ". Hooks only observe calls; originals always run unchanged.");
+    }
+
+    private int installSystemUiRegistrationCandidates(String label, Class<?> root) {
+        int installed = 0;
+        for (Method method : collectHierarchyMethods(root)) {
+            if (!isShellRegistrationCandidate(method)
+                    || java.lang.reflect.Modifier.isAbstract(method.getModifiers())) {
+                continue;
+            }
+
+            try {
                 method.setAccessible(true);
-                String hookId = "pixelanimations.systemui.remote-handler-" + name + "-"
-                        + method.getParameterCount() + "-"
+                String hookId = "pixelanimations.systemui." + label + "-"
+                        + method.getName() + "-" + method.getParameterCount() + "-"
                         + Integer.toHexString(method.toGenericString().hashCode());
                 hook(method)
                         .setId(hookId)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
                             java.util.List<Object> args = chain.getArgs();
+                            int callerPid = android.os.Binder.getCallingPid();
+                            int callerUid = android.os.Binder.getCallingUid();
                             log(Log.INFO, TAG,
-                                    "SYSTEMUI REMOTE_HANDLER_CALL method=" + method.toGenericString()
+                                    "SYSTEMUI REGISTRATION_CANDIDATE_CALL source=" + label
+                                            + " method=" + method.toGenericString()
+                                            + " callerPid=" + callerPid
+                                            + " callerUid=" + callerUid
                                             + " args=" + describeArguments(args));
-                            if (args.size() > 0 && !"removeFiltered".equals(name)) {
-                                logTransitionFilter(args.get(0), name);
+
+                            for (Object arg : args) {
+                                if (arg == null) continue;
+                                String argType = arg.getClass().getName();
+                                if (argType.contains("TransitionFilter")) {
+                                    logTransitionFilter(arg, method.getName());
+                                }
+                                if (argType.contains("RemoteTransition")
+                                        || argType.contains("IRemoteTransition")) {
+                                    inspectRemoteTransition(arg, label + "." + method.getName());
+                                }
                             }
-                            int remoteIndex = "removeFiltered".equals(name) ? 0 : 1;
-                            if (args.size() > remoteIndex) {
-                                inspectRemoteTransition(args.get(remoteIndex),
-                                        "SystemUI.RemoteTransitionHandler." + name);
-                            }
+
                             Object result = chain.proceed();
-                            Object normal = safeField(chain.getThisObject(), "mFilters");
-                            Object takeover = safeField(chain.getThisObject(), "mTakeoverFilters");
-                            log(Log.INFO, TAG, "SYSTEMUI REMOTE_HANDLER_STATE method=" + name
-                                    + " normalFilterCount=" + collectionSize(normal)
-                                    + " takeoverFilterCount=" + collectionSize(takeover));
+                            log(Log.INFO, TAG,
+                                    "SYSTEMUI REGISTRATION_CANDIDATE_RETURN source=" + label
+                                            + " method=" + method.getName()
+                                            + " resultClass=" + className(result));
+                            if ("remote-handler".equals(label)) {
+                                Object normal = safeField(chain.getThisObject(), "mFilters");
+                                Object takeover = safeField(chain.getThisObject(), "mTakeoverFilters");
+                                log(Log.INFO, TAG, "SYSTEMUI REMOTE_HANDLER_STATE method="
+                                        + method.getName()
+                                        + " normalFilterCount=" + collectionSize(normal)
+                                        + " takeoverFilterCount=" + collectionSize(takeover));
+                            }
                             return result;
                         });
                 installed++;
-                handlerHooks++;
-                log(Log.INFO, TAG, "SYSTEMUI hook installed: " + method.toGenericString());
+                Log.i(TAG, "SYSTEMUI candidate hook installed source=" + label
+                        + " method=" + method.toGenericString());
+                log(Log.INFO, TAG, "SYSTEMUI candidate hook installed source=" + label
+                        + " method=" + method.toGenericString());
+            } catch (Throwable error) {
+                Log.w(TAG, "SYSTEMUI candidate hook failed source=" + label
+                        + " method=" + method.toGenericString()
+                        + " error=" + error.getClass().getSimpleName());
+                log(Log.WARN, TAG, "SYSTEMUI candidate hook failed source=" + label
+                        + " method=" + method.toGenericString()
+                        + " error=" + error.getClass().getSimpleName());
             }
-            log(Log.INFO, TAG, "SYSTEMUI remote-handler candidate hooks installed="
-                    + handlerHooks);
-        } catch (Throwable error) {
-            log(Log.WARN, TAG, "SYSTEMUI RemoteTransitionHandler hook unavailable: "
-                    + error.getClass().getSimpleName() + ":" + error.getMessage());
         }
 
-        log(Log.INFO, TAG, "SYSTEMUI Shell receiver tracing ready. Installed hooks="
-                + installed + ". No registration or transition behavior was modified.");
+        log(Log.INFO, TAG, "SYSTEMUI registration candidate hooks installed source="
+                + label + " count=" + installed);
+        return installed;
+    }
+
+    private int installShellBinderTransactionTracing(Class<?> root) {
+        int installed = 0;
+        for (Method method : collectHierarchyMethods(root)) {
+            if (!"onTransact".equals(method.getName())
+                    || !method.getDeclaringClass().getName().contains("IShellTransitions")
+                    || java.lang.reflect.Modifier.isAbstract(method.getModifiers())) {
+                continue;
+            }
+
+            try {
+                method.setAccessible(true);
+                hook(method)
+                        .setId("pixelanimations.systemui.shell-binder-on-transact-"
+                                + method.getParameterCount())
+                        .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                        .intercept(chain -> {
+                            java.util.List<Object> args = chain.getArgs();
+                            Object data = args.size() > 1 ? args.get(1) : null;
+                            Object code = args.size() > 0 ? args.get(0) : null;
+                            Object flags = args.size() > 3 ? args.get(3) : null;
+                            String descriptor = peekParcelInterfaceToken(data);
+                            Log.i(TAG, "SYSTEMUI SHELL_BINDER_TRANSACTION code=" + value(code)
+                                    + " flags=" + value(flags)
+                                    + " descriptor=" + descriptor
+                                    + " callerPid=" + android.os.Binder.getCallingPid()
+                                    + " callerUid=" + android.os.Binder.getCallingUid()
+                                    + " owner=" + method.getDeclaringClass().getName());
+                            log(Log.INFO, TAG,
+                                    "SYSTEMUI SHELL_BINDER_TRANSACTION code=" + value(code)
+                                            + " flags=" + value(flags)
+                                            + " descriptor=" + descriptor
+                                            + " callerPid=" + android.os.Binder.getCallingPid()
+                                            + " callerUid=" + android.os.Binder.getCallingUid()
+                                            + " owner=" + method.getDeclaringClass().getName());
+                            return chain.proceed();
+                        });
+                installed++;
+                log(Log.INFO, TAG, "SYSTEMUI binder transaction hook installed: "
+                        + method.toGenericString());
+            } catch (Throwable error) {
+                log(Log.WARN, TAG, "SYSTEMUI binder transaction hook failed: "
+                        + error.getClass().getSimpleName() + ":" + error.getMessage());
+            }
+        }
+        log(Log.INFO, TAG,
+                "SYSTEMUI binder transaction hooks installed=" + installed);
+        return installed;
+    }
+
+    private static String peekParcelInterfaceToken(Object value) {
+        if (!(value instanceof android.os.Parcel)) return "not-parcel";
+        android.os.Parcel parcel = (android.os.Parcel) value;
+        int position = -1;
+        try {
+            position = parcel.dataPosition();
+            String token = parcel.readString();
+            return token == null ? "null" : token;
+        } catch (Throwable error) {
+            return "unreadable:" + error.getClass().getSimpleName();
+        } finally {
+            if (position >= 0) {
+                try {
+                    parcel.setDataPosition(position);
+                } catch (Throwable ignored) {
+                }
+            }
+        }
+    }
+
+    private static boolean isShellRegistrationCandidate(Method method) {
+        String name = method.getName().toLowerCase(Locale.ROOT);
+        if ((name.contains("register") || name.contains("unregister"))
+                && name.contains("remote")) {
+            return true;
+        }
+
+        for (Class<?> parameter : method.getParameterTypes()) {
+            String type = parameter.getName();
+            if (type.contains("RemoteTransition")
+                    || type.contains("IRemoteTransition")
+                    || type.contains("TransitionFilter")) {
+                return true;
+            }
+        }
+        String result = method.getReturnType().getName();
+        return result.contains("RemoteTransition")
+                || result.contains("IRemoteTransition")
+                || result.contains("TransitionFilter");
+    }
+
+    private void logSystemUiClassSurface(
+            String label, Class<?> root, boolean includeAllShellMethods) {
+        StringBuilder hierarchy = new StringBuilder();
+        StringBuilder interfaces = new StringBuilder();
+        StringBuilder methodsText = new StringBuilder();
+        StringBuilder fieldsText = new StringBuilder();
+        java.util.Set<Class<?>> seenInterfaces = new java.util.HashSet<>();
+        int methodCount = 0;
+        int fieldCount = 0;
+
+        for (Class<?> type = root; type != null; type = type.getSuperclass()) {
+            if (hierarchy.length() > 0) hierarchy.append(" -> ");
+            hierarchy.append(type.getName());
+            appendInterfaceTree(type, seenInterfaces, interfaces);
+
+            for (Field field : type.getDeclaredFields()) {
+                String fieldName = field.getName();
+                String fieldType = field.getType().getName();
+                String lower = (fieldName + " " + fieldType).toLowerCase(Locale.ROOT);
+                if (!lower.contains("remote") && !lower.contains("transition")
+                        && !lower.contains("filter") && !fieldName.startsWith("TRANSACTION_")
+                        && !"DESCRIPTOR".equals(fieldName)) {
+                    continue;
+                }
+                if (fieldsText.length() > 0) fieldsText.append(" | ");
+                fieldsText.append(type.getName()).append("#")
+                        .append(fieldName).append(":").append(fieldType);
+                if (java.lang.reflect.Modifier.isStatic(field.getModifiers())
+                        && (fieldName.startsWith("TRANSACTION_")
+                                || "DESCRIPTOR".equals(fieldName))) {
+                    try {
+                        field.setAccessible(true);
+                        fieldsText.append("=").append(value(field.get(null)));
+                    } catch (Throwable ignored) {
+                    }
+                }
+                fieldCount++;
+                if (fieldsText.length() > 6500) {
+                    fieldsText.append(" | ...truncated");
+                    break;
+                }
+            }
+        }
+
+        for (Method method : collectHierarchyMethods(root)) {
+            String owner = method.getDeclaringClass().getName();
+            boolean shellOwner = owner.startsWith("com.android.wm.shell.transition")
+                    || owner.contains("IShellTransitions");
+            if (!isShellRegistrationCandidate(method)
+                    && !(includeAllShellMethods && shellOwner)) {
+                continue;
+            }
+            if (methodsText.length() > 0) methodsText.append(" | ");
+            methodsText.append(method.toGenericString());
+            methodCount++;
+            if (methodsText.length() > 8500 || methodCount >= 100) {
+                methodsText.append(" | ...truncated");
+                break;
+            }
+        }
+
+        String message = "SYSTEMUI DEEP_SURFACE label=" + label
+                + " root=" + root.getName()
+                + " loader=" + String.valueOf(root.getClassLoader())
+                + " hierarchy=[" + hierarchy + "]"
+                + " interfaces=[" + interfaces + "]"
+                + " relevantMethods(" + methodCount + ")=[" + methodsText + "]"
+                + " relevantFields(" + fieldCount + ")=[" + fieldsText + "]";
+        Log.i(TAG, message);
+        log(Log.INFO, TAG, message);
+    }
+
+    private static void appendInterfaceTree(
+            Class<?> type, java.util.Set<Class<?>> seen, StringBuilder output) {
+        for (Class<?> iface : type.getInterfaces()) {
+            if (!seen.add(iface)) continue;
+            if (output.length() > 0) output.append(" | ");
+            output.append(iface.getName());
+            appendInterfaceTree(iface, seen, output);
+        }
     }
 
     private static java.util.List<Method> collectHierarchyMethods(Class<?> root) {
         java.util.LinkedHashMap<String, Method> methods = new java.util.LinkedHashMap<>();
+        java.util.Set<Class<?>> visitedInterfaces = new java.util.HashSet<>();
         for (Class<?> type = root; type != null; type = type.getSuperclass()) {
             for (Method method : type.getDeclaredMethods()) {
-                StringBuilder key = new StringBuilder(method.getName()).append('(');
-                for (Class<?> parameter : method.getParameterTypes()) {
-                    key.append(parameter.getName()).append(';');
-                }
-                key.append(')').append(method.getReturnType().getName());
-                methods.putIfAbsent(key.toString(), method);
+                putMethod(methods, method);
             }
+            collectInterfaceMethods(type.getInterfaces(), visitedInterfaces, methods);
         }
-        // Include public inherited methods that may be supplied by an interface base class.
+        // Include public inherited methods that may be supplied by interface or base classes.
         for (Method method : root.getMethods()) {
-            StringBuilder key = new StringBuilder(method.getName()).append('(');
-            for (Class<?> parameter : method.getParameterTypes()) {
-                key.append(parameter.getName()).append(';');
-            }
-            key.append(')').append(method.getReturnType().getName());
-            methods.putIfAbsent(key.toString(), method);
+            putMethod(methods, method);
         }
         return new java.util.ArrayList<>(methods.values());
+    }
+
+    private static void collectInterfaceMethods(
+            Class<?>[] interfaces,
+            java.util.Set<Class<?>> visited,
+            java.util.Map<String, Method> output) {
+        for (Class<?> iface : interfaces) {
+            if (!visited.add(iface)) continue;
+            for (Method method : iface.getDeclaredMethods()) {
+                putMethod(output, method);
+            }
+            collectInterfaceMethods(iface.getInterfaces(), visited, output);
+        }
+    }
+
+    private static void putMethod(
+            java.util.Map<String, Method> output, Method method) {
+        StringBuilder key = new StringBuilder(method.getName()).append('(');
+        for (Class<?> parameter : method.getParameterTypes()) {
+            key.append(parameter.getName()).append(';');
+        }
+        key.append(')').append(method.getReturnType().getName());
+        output.putIfAbsent(key.toString(), method);
     }
 
     private void logSystemUiMethodInventory(
