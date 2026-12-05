@@ -67,7 +67,7 @@ public final class PixelAnimationsEntry extends XposedModule {
     @Override
     public void onModuleLoaded(ModuleLoadedParam param) {
         processName = param.getProcessName();
-        String message = "BUILD_ID=26 VERSION=0.2.7 module=PixelAnimations"
+        String message = "BUILD_ID=27 VERSION=0.2.8 module=PixelAnimations"
                 + " process=" + processName
                 + " isSystemServer=" + param.isSystemServer();
         // Direct Android logging is a fallback alongside the Vector/Xposed log channel.
