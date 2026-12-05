@@ -2,7 +2,7 @@
     id("com.android.application")
 }
 
-// Build 21: uniquely identifiable registration-object inspector package.
+// Build 23: SystemUI lifecycle diagnostics and receiver instrumentation.
 android {
     namespace = "app.pixelanimations"
     compileSdk = 36
@@ -11,8 +11,8 @@ android {
         applicationId = "app.pixelanimations"
         minSdk = 26
         targetSdk = 36
-        versionCode = 5
-        versionName = "0.2.3"
+        versionCode = 6
+        versionName = "0.2.4"
     }
 
     compileOptions {
